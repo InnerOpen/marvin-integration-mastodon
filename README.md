@@ -1,6 +1,6 @@
 # marvin-integration-mastodon
 
-A [Marvin](https://claude.ai/code) integration for **Mastodon**. It posts text, an optional link, and up to four images
+A [Marvin](https://github.com/InnerOpen/marvin) integration for **Mastodon**. It posts text, an optional link, and up to four images
 with alt text through Marvin's shared **`social.post`** capability, and (since 0.2.0) takes part in the conversation
 through the shared social engagement capabilities: read mentions and replies, reply (privately by default), favourite,
 boost, send a direct message and delete your own replies. Every connected network answers the same capabilities, with no
