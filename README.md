@@ -142,8 +142,8 @@ Failures carry the plugin's stable codes (`refused`, `auth`, `unsupported`, `rat
   needs a readable instance (a 404, from a server with no v2 endpoint, uses the defaults); a dry run doesn't.
 - **Images:** downloaded through the core's `ctx.http` (timeouts, size cap, SSRF guard). The Mastodon token is never sent
   to the image host. **Multipart:** the SDK's `HttpHelper` has only `json=` and raw `data=` bytes, no `files=`, so the
-  `multipart/form-data` body (`file` + `description`) is **built by hand** with a boundary (`multipart.py`) and sent as
-  `data=` with the boundary in `Content-Type`.
+  `multipart/form-data` body (`file` + `description`) is built by the SDK's `encode_multipart` and sent as `data=` with
+  the boundary in `Content-Type`.
 - **Processing:** `POST /api/v2/media` answers 200 when the file is ready and 202 when Mastodon is still processing it.
   On 202 the plugin polls `GET /api/v1/media/:id` (206 = still working, 200 = ready) up to 10 times, 2 s apart, then
   fails without posting. The pause is `MastodonProvider._sleep`, patched in tests.

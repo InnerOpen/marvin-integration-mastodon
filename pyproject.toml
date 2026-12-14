@@ -5,7 +5,7 @@ description = "Mastodon integration for Marvin — post a status through social.
 readme = "README.md"
 requires-python = ">=3.11"
 # 0.15: `playbook_blueprint` — the integration ships a Playbook.
-dependencies = ["marvin-integration-sdk>=0.19,<1"]
+dependencies = ["marvin-integration-sdk>=0.23,<1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.11"]

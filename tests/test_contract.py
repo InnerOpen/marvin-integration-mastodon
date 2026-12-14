@@ -11,3 +11,6 @@ class TestMastodonContract(IntegrationContract):
     @pytest.fixture
     def provider(self):
         return MastodonProvider()
+
+    def test_declares_its_logo(self, provider):
+        assert provider.logo == "logo.svg"

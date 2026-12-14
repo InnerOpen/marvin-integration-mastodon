@@ -23,6 +23,7 @@ schedule, post polls or hide other people's replies.
   `alt` (one per image), `link`, `dry_run`. Returns `posted`, `post_id`, `url`, `network` ("mastodon") and, on a
   dry run, `would_post`.
 - `delete_status` (needs approval): arg `id` (the `post_id` a post returned). Returns `deleted`, `id`, `network`.
+  The undo for a post. For a reply from the inbox use `delete_comment`, Marvin's shared social delete.
 - `comments` (`social.comments`): args `since` (the cursor returned last time), `limit` (default 50), `kinds`. Returns
   `items` (oldest first) and `cursor`. Mastodon has no separate comments: your mentions are the source, and a mention that
   replies to one of your own statuses is kind `reply`, any other is `mention` (`comment` is never produced). Each item has

@@ -216,6 +216,13 @@ def test_an_image_served_as_octet_stream_is_recognised_by_its_bytes():
     assert part["filename"] == "photo.png"
 
 
+def test_the_uploaded_file_name_is_made_safe_for_the_header():
+    url = 'https://assets.example.test/a"b c.png'
+    http = FakeMastodon(images={url: (PNG, "image/png")})
+    post(http, {"text": "pic", "images": [url]})
+    assert http.uploads[0].multipart()["file"]["filename"] == "a_b_c.png"
+
+
 def test_a_url_that_is_not_an_image_is_refused():
     http = FakeMastodon(images={IMG1: (b"<html>nope</html>", "text/html")})
     refused(http, {"text": "pic", "images": [IMG1]})

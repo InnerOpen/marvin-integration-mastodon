@@ -24,7 +24,7 @@ import mimetypes
 import re
 import time
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import ClassVar
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -43,8 +43,10 @@ from marvin_integration_sdk import (
     playbook_blueprint,
     register_provider,
 )
+from marvin_integration_sdk.http import FormPart, encode_multipart, header, retry_after, safe_filename
+from marvin_integration_sdk.media import sniff_image
+from marvin_integration_sdk.social import flag, social_action
 
-from .multipart import encode_multipart
 from .text import URL_PLACEHOLDER, count_characters, html_to_text
 
 NETWORK = "mastodon"
@@ -113,23 +115,12 @@ class MastodonError(IntegrationError):
         super().__init__(message, code=code, retry_after=retry_after)
 
 
-def _header(resp: Response, name: str) -> str:
-    return next((str(v).strip() for k, v in (resp.headers or {}).items() if k.lower() == name.lower()), "")
-
-
 def _retry_after(resp: Response) -> float | None:
-    """Seconds from ``Retry-After`` (delta-seconds or an HTTP date) or Mastodon's ``X-RateLimit-Reset`` (ISO time)."""
-    value = _header(resp, "retry-after")
-    if value:
-        try:
-            return max(0.0, float(value))
-        except ValueError:
-            try:
-                when = parsedate_to_datetime(value)
-                return max(0.0, (when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp() - time.time())
-            except (TypeError, ValueError):
-                pass
-    value = _header(resp, "x-ratelimit-reset")
+    """Seconds from ``Retry-After``, else from Mastodon's ``X-RateLimit-Reset`` (an ISO time)."""
+    seconds = retry_after(resp)
+    if seconds is not None:
+        return seconds
+    value = header(resp, "x-ratelimit-reset")
     if value:
         try:
             return max(0.0, datetime.fromisoformat(value).timestamp() - time.time())
@@ -179,78 +170,10 @@ def _positive_int(value, default: int) -> int:
     return number if number > 0 else default
 
 
-_YES = ("true", "1", "yes", "y", "on")
-_NO = ("false", "0", "no", "n", "off")
-
-
-def _flag(value, default: bool) -> bool:
-    """A yes/no argument — templates can hand over the strings "true"/"false". Blank is "not given" (``default``); any other
-    word is refused, since guessing wrong can make a private message public."""
-    if value is None:
-        return default
-    if isinstance(value, str):
-        word = value.strip().lower()
-        if not word:
-            return default
-        if word in _YES or word in _NO:
-            return word in _YES
-        raise MastodonError(f"{value!r} is not yes or no.", CODE_REFUSED)
-    return bool(value)
-
-
-def _sniff_image(data: bytes) -> str | None:
-    """The MIME type of the common image formats by their magic bytes, for hosts that serve them as octet-stream."""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
+_flag = partial(flag, refuse=partial(MastodonError, code=CODE_REFUSED))
 
 
 _STR = {"type": "string"}
-_POST_OUTPUT = {
-    "type": "object",
-    "properties": {
-        "posted": {"type": "boolean"},
-        "post_id": {"type": ["string", "null"], "description": "The status id."},
-        "url": {"type": ["string", "null"], "description": "The status's permalink (its `url`)."},
-        "network": {"type": "string", "const": NETWORK},
-        "would_post": {"type": "object", "description": "On a dry run: the text, image plan and visibility that would go out."},
-    },
-    "required": ["posted", "network"],
-}
-
-
-_COMMENT_ITEM = {
-    "type": "object",
-    "properties": {
-        "id": {**_STR, "description": "The mention's status id: pass it to reply, like and delete_comment."},
-        "kind": {
-            "type": "string",
-            "enum": [KIND_REPLY, KIND_MENTION, KIND_MESSAGE],
-            "description": "reply: answers one of your statuses. message: a direct status (a DM). mention: anything else.",
-        },
-        "post_id": {"type": ["string", "null"], "description": "The status this one replies to, if any."},
-        "post_url": {"type": ["string", "null"], "description": "Permalink of that status when it is yours."},
-        "author": {"type": "object", "properties": {"id": _STR, "handle": {**_STR, "description": "user or user@instance."}, "name": _STR}},
-        "text": {**_STR, "description": "The status as plain text."},
-        "created_at": {**_STR, "description": "ISO 8601, UTC."},
-        "url": {"type": ["string", "null"]},
-        "network": {"type": "string", "const": NETWORK},
-    },
-}
-_COMMENTS_OUTPUT = {
-    "type": "object",
-    "properties": {
-        "items": {"type": "array", "items": _COMMENT_ITEM, "description": "Oldest first."},
-        "cursor": {**_STR, "description": "Pass as 'since' next time."},
-    },
-    "required": ["items", "cursor"],
-}
 
 
 @register_provider
@@ -357,37 +280,30 @@ class MastodonProvider(IntegrationProvider):
     error_policy: ClassVar[ErrorPolicy] = ERROR_POLICY
 
     actions = (
-        ProviderAction(
+        social_action(
+            "post",
             key="post_status",
+            network=NETWORK,
             label="Post to Mastodon",
             description=(
                 "Post a status: text (with the link appended on a new line), up to 4 images with alt text (the instance's own limit). "
                 "Public and not quietly undoable, so a person approves it first. A dry run reports what would go out without uploading or posting."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "text": {
-                        **_STR,
-                        "description": "The status text. Counted the Mastodon way: a URL is 23 characters; the instance's limit applies.",
-                    },
-                    "images": {
-                        "type": "array",
-                        "items": _STR,
-                        "maxItems": CONTRACT_MAX_IMAGES,
-                        "description": "Public https image URLs (0–10; Mastodon takes up to the instance's limit, 4 by default).",
-                    },
-                    "alt": {"type": "array", "items": _STR, "description": "Alt text, one per image, in the same order (optional)."},
-                    "link": {**_STR, "description": "A URL appended to the text on a new line unless it is already in it."},
-                    "dry_run": {"type": "boolean", "default": False},
+            inputs={
+                "text": {"description": "The status text. Counted the Mastodon way: a URL is 23 characters; the instance's limit applies."},
+                "images": {
+                    "maxItems": CONTRACT_MAX_IMAGES,
+                    "description": "Public https image URLs (0–10; Mastodon takes up to the instance's limit, 4 by default).",
                 },
-                "required": ["text"],
-                "additionalProperties": False,
+                "alt": {"description": "Alt text, one per image, in the same order (optional)."},
+                "link": {"description": "A URL appended to the text on a new line unless it is already in it."},
             },
-            capability=CAPABILITY,
-            output_schema=_POST_OUTPUT,
-            cost_hint="free",
-            requires_approval=True,
+            outputs={
+                "post_id": {"description": "The status id."},
+                "url": {"description": "The status's permalink (its `url`)."},
+                "would_post": {"description": "On a dry run: the text, image plan and visibility that would go out."},
+            },
+            required_outputs=("posted", "network"),
         ),
         ProviderAction(
             key="delete_status",
@@ -406,159 +322,90 @@ class MastodonProvider(IntegrationProvider):
             cost_hint="free",
             requires_approval=True,
         ),
-        ProviderAction(
-            key="comments",
+        social_action(
+            "comments",
+            network=NETWORK,
             label="Read mentions and replies",
             description=(
                 "Read the mentions of your account (Mastodon has no separate comments: a reply to one of your statuses arrives as a mention) as "
                 "normalised items, oldest first. A mention that replies to one of your own statuses is kind 'reply'; any other is 'mention'. "
                 "Pass back the cursor from the last call as 'since' to get only what is new."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "since": {
-                        **_STR,
-                        "description": "The cursor this action returned last time (opaque). Omit it on a first run: you get the newest items.",
-                    },
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_COMMENTS_LIMIT, "default": DEFAULT_COMMENTS_LIMIT},
-                    "kinds": {
-                        "type": "array",
-                        "items": {"type": "string", "enum": list(COMMENT_KINDS)},
-                        "description": "Only these kinds (default: all).",
-                    },
-                },
-                "additionalProperties": False,
+            inputs={
+                "since": {"description": "The cursor this action returned last time (opaque). Omit it on a first run: you get the newest items."},
+                "limit": {"maximum": MAX_COMMENTS_LIMIT, "default": DEFAULT_COMMENTS_LIMIT},
+                "kinds": {"items": {"type": "string", "enum": list(COMMENT_KINDS)}, "description": "Only these kinds (default: all)."},
             },
-            capability=CAP_COMMENTS,
-            output_schema=_COMMENTS_OUTPUT,
-            cost_hint="free",
+            outputs={
+                "items": {"description": "Oldest first."},
+                "cursor": {"description": "Pass as 'since' next time."},
+                "items.id": {"description": "The mention's status id: pass it to reply, like and delete_comment."},
+                "items.kind": {
+                    "enum": [KIND_REPLY, KIND_MENTION, KIND_MESSAGE],
+                    "description": "reply: answers one of your statuses. message: a direct status (a DM). mention: anything else.",
+                },
+                "items.post_id": {"description": "The status this one replies to, if any."},
+                "items.post_url": {"description": "Permalink of that status when it is yours."},
+                "items.author.handle": {"description": "user or user@instance."},
+                "items.text": {"description": "The status as plain text."},
+            },
+            required_outputs=("items", "cursor"),
         ),
-        ProviderAction(
-            key="reply",
+        social_action(
+            "reply",
+            network=NETWORK,
             label="Reply to a mention",
             description=(
                 "Reply to a mention or reply with a status that mentions its author. Private (the default) is a direct status only they see; "
                 "private=false posts a public reply in the thread. A dry run reports what would go out without posting."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "comment_id": {**_STR, "description": "The id of the item to answer (an item's id from comments)."},
-                    "text": {**_STR, "description": "The reply. The author's @handle is put in front unless it is already in the text."},
-                    "private": {"type": "boolean", "default": True},
-                    "dry_run": {"type": "boolean", "default": False},
-                },
-                "required": ["comment_id", "text"],
-                "additionalProperties": False,
+            inputs={
+                "comment_id": {"description": "The id of the item to answer (an item's id from comments)."},
+                "text": {"description": "The reply. The author's @handle is put in front unless it is already in the text."},
             },
-            capability=CAP_REPLY,
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "replied": {"type": "boolean"},
-                    "reply_id": {"type": ["string", "null"]},
-                    "private": {"type": "boolean"},
-                    "url": {"type": ["string", "null"]},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_reply": {"type": "object", "description": "On a dry run: the text and visibility that would go out."},
-                },
-                "required": ["replied", "network"],
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"would_reply": {"description": "On a dry run: the text and visibility that would go out."}},
+            required_outputs=("replied", "network"),
         ),
-        ProviderAction(
-            key="like",
+        social_action(
+            "like",
+            network=NETWORK,
             label="Favourite a mention or reply",
             description="Favourite (like) a status by id. Easily undone, so it needs no approval.",
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {**_STR, "description": "The status id."}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            capability=CAP_LIKE,
-            output_schema={"type": "object", "properties": {"liked": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}}},
-            cost_hint="free",
+            inputs={"comment_id": {"description": "The status id."}},
         ),
-        ProviderAction(
-            key="repost",
+        social_action(
+            "repost",
+            network=NETWORK,
             label="Boost a status",
             description="Boost (repost) a status by id to your followers. Public, so a person approves it first.",
-            input_schema={
-                "type": "object",
-                "properties": {"post_id": {**_STR, "description": "The status id to boost."}},
-                "required": ["post_id"],
-                "additionalProperties": False,
-            },
-            capability=CAP_REPOST,
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "reposted": {"type": "boolean"},
-                    "url": {"type": ["string", "null"], "description": "The boosted post's permalink."},
-                    "network": {"type": "string", "const": NETWORK},
-                },
-            },
-            cost_hint="free",
-            requires_approval=True,
+            inputs={"post_id": {"description": "The status id to boost."}},
+            outputs={"url": {"description": "The boosted post's permalink."}},
         ),
-        ProviderAction(
-            key="message",
+        social_action(
+            "message",
+            network=NETWORK,
             label="Send a direct message",
             description=(
                 "Send a direct status (visible only to the person mentioned) to an account given by handle or id. "
                 "A dry run reports what would go out without sending."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "to": {
-                        "type": "object",
-                        "properties": {
-                            "id": {**_STR, "description": "The account id (its handle is looked up)."},
-                            "handle": {**_STR, "description": "user or user@instance, with or without the leading @."},
-                        },
-                        "additionalProperties": False,
-                    },
-                    "text": {**_STR, "description": "The message. The @handle is put in front unless it is already in the text."},
-                    "dry_run": {"type": "boolean", "default": False},
-                },
-                "required": ["to", "text"],
-                "additionalProperties": False,
+            inputs={
+                "to.id": {"description": "The account id (its handle is looked up)."},
+                "to.handle": {"description": "user or user@instance, with or without the leading @."},
+                "text": {"description": "The message. The @handle is put in front unless it is already in the text."},
             },
-            capability=CAP_MESSAGE,
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "sent": {"type": "boolean"},
-                    "message_id": {"type": ["string", "null"]},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_send": {"type": "object", "description": "On a dry run: the text and recipient that would go out."},
-                },
-                "required": ["sent", "network"],
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"would_send": {"description": "On a dry run: the text and recipient that would go out."}},
+            required_outputs=("sent", "network"),
         ),
-        ProviderAction(
-            key="delete_comment",
+        social_action(
+            "delete_comment",
+            network=NETWORK,
             label="Delete one of your replies",
             description=(
                 "Delete one of your own statuses (such as a reply) by id. Mastodon can't delete other people's replies: that is refused "
                 "with code 'unsupported'. Not undoable, so a person approves it first."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {**_STR, "description": "The id of your own status."}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            capability=CAP_DELETE_COMMENT,
-            output_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}}},
-            cost_hint="free",
-            requires_approval=True,
+            inputs={"comment_id": {"description": "The id of your own status."}},
         ),
     )
 
@@ -800,10 +647,10 @@ class MastodonProvider(IntegrationProvider):
             raise MastodonError(f"The image {url} is empty.", CODE_REFUSED)
         if len(data) > size_limit:
             raise MastodonError(f"The image {url} is {len(data) // 1024} KB; the instance's limit is {size_limit // 1024} KB.", CODE_REFUSED)
-        content_type = _header(resp, "content-type").split(";")[0].strip().lower()
+        content_type = header(resp, "content-type").split(";")[0].strip().lower()
         if not content_type.startswith("image/"):
             # Some hosts serve images as octet-stream; trust the bytes, not the label, but never upload a web page.
-            content_type = _sniff_image(data) or ""
+            content_type = sniff_image(data) or ""
         if not content_type:
             raise MastodonError(f"{url} did not return an image.", CODE_REFUSED)
         name = urlsplit(url).path.rsplit("/", 1)[-1] or "image"
@@ -826,11 +673,11 @@ class MastodonProvider(IntegrationProvider):
 
     def _upload_image(self, ctx: IntegrationContext, url: str, alt: str, size_limit: int) -> str:
         data, content_type, filename = self._fetch_image(ctx, url, size_limit)
-        body, header = encode_multipart(
-            {"description": alt} if alt else {}, file_field="file", filename=filename, content_type=content_type, data=data
-        )
+        parts = [FormPart("description", alt)] if alt else []
+        parts.append(FormPart("file", data, filename=safe_filename(filename, "image"), content_type=content_type))
+        body, form_type = encode_multipart(parts)
         resp = self._request(
-            ctx, "post", "/api/v2/media", what="image upload", ok=(200, 202), headers={"Content-Type": header}, data=body, timeout=UPLOAD_TIMEOUT
+            ctx, "post", "/api/v2/media", what="image upload", ok=(200, 202), headers={"Content-Type": form_type}, data=body, timeout=UPLOAD_TIMEOUT
         )
         media_id = str(self._json(resp, "image upload").get("id") or "")
         if not media_id:
