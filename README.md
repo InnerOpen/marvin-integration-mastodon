@@ -100,10 +100,10 @@ network. Gated actions (`requires_approval`) need an Approval step in a workflow
 There is no `social.hide`: Mastodon can't hide other people's replies.
 
 - **`comments`** `{since?, limit = 50, kinds?}`. Source: `GET /api/v1/notifications?types[]=mention`. The `cursor` is
-  the id of the last notification returned; pass it back as `since` and it is sent as `since_id`. Mastodon answers
-  newest first, so the plugin pages back with `max_id` (40 a page) until it has everything newer than the cursor, then
-  returns the oldest `limit` of them; if more are waiting the cursor stops after the last one returned, so the next poll
-  continues from there. Without a cursor you get the newest `limit` (a first run doesn't replay history). `kinds`
+  the id of the last notification returned; pass it back as `since` and it is sent as `since_id` and `min_id`, so the
+  plugin pages forward from it (40 a page, at most 25 pages a poll) and returns the oldest `limit`; if more are waiting
+  the cursor stops after the last one returned, so the next poll continues from there. A `since` that isn't such an id is
+  `invalid_cursor`. Without a cursor you get the newest `limit` (a first run doesn't replay history). `kinds`
   filters, and the cursor still moves past what was filtered out. Each item is
   `{id, kind, post_id, post_url, author: {id, handle, name}, text, created_at, url, network: "mastodon"}`:
   - `id`: the mention's **status id** (what `reply`, `like` and `delete_comment` take as `comment_id`).
@@ -133,7 +133,7 @@ There is no `social.hide`: Mastodon can't hide other people's replies.
   (any id, unchanged) is still there.
 
 Failures carry the plugin's stable codes (`refused`, `auth`, `unsupported`, `rate_limited`, `unavailable`, `config`,
-`unknown`); a bad argument or an over-long reply is `refused`.
+`unknown`, `invalid_cursor`); a bad argument or an over-long reply is `refused`.
 
 ## How it works
 

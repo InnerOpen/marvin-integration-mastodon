@@ -170,13 +170,23 @@ def test_two_polls_in_a_row_see_every_mention_once():
     assert [i["id"] for i in first["items"]] == ["5001", "5002"] and [i["id"] for i in second["items"]] == ["5003"]
 
 
-def test_it_pages_back_through_max_id_until_nothing_is_left():
+def test_it_pages_forward_from_the_cursor_until_nothing_is_left():
     http = FakeMastodon(notifications=[note(n) for n in range(101, 201)])  # 100 new, page size 40
     out = run("comments", {"since": "100", "limit": 200}, http)
     assert [i["id"] for i in out["items"]] == [str(5000 + n) for n in range(101, 201)] and out["cursor"] == "200"
     queries = asked(http)
-    assert [q.get("max_id") for q in queries] == [None, ["161"], ["121"], ["101"]]
+    assert [q.get("min_id") for q in queries] == [["100"], ["140"], ["180"], ["200"]]
     assert all(q["since_id"] == ["100"] for q in queries)
+
+
+def test_a_backlog_over_the_page_cap_is_read_over_later_polls_with_nothing_skipped(monkeypatch):
+    monkeypatch.setattr("marvin_integration_mastodon.provider.MAX_NOTIFICATION_PAGES", 2)
+    http = FakeMastodon(notifications=[note(n) for n in range(1, 201)])
+    seen, cursor = [], "0"
+    for _ in range(3):
+        out = run("comments", {"since": cursor, "limit": 200}, http)
+        seen, cursor = seen + [i["id"] for i in out["items"]], out["cursor"]
+    assert seen == [str(5000 + n) for n in range(1, 201)] and cursor == "200"
 
 
 def test_limit_hands_over_the_oldest_and_the_cursor_stops_there_so_nothing_is_lost():
@@ -200,9 +210,7 @@ def test_the_default_limit_is_50():
     assert len(out["items"]) == 50 and out["cursor"] == "50"
 
 
-@pytest.mark.parametrize(
-    "args", [{"limit": 0}, {"limit": 1000}, {"limit": "many"}, {"kinds": ["spam"]}, {"kinds": "reply"}, {"since": "../x"}, {"since": 5}]
-)
+@pytest.mark.parametrize("args", [{"limit": 0}, {"limit": 1000}, {"limit": "many"}, {"kinds": ["spam"]}, {"kinds": "reply"}])
 def test_bad_comment_arguments_are_refused_before_any_request(args):
     http = FakeMastodon()
     refused("comments", args, http)
@@ -214,6 +222,32 @@ def test_a_server_that_ignores_max_id_does_not_loop_forever():
     plain = http.get
     http.get = lambda url, **kw: reply(200, [note(1), note(2)]) if "/notifications" in url else plain(url, **kw)
     assert [i["id"] for i in run("comments", {"since": "0"}, http)["items"]] == ["5001", "5002"]
+
+
+@pytest.mark.parametrize("since", ["../x", 5])
+def test_a_bad_cursor_is_invalid_cursor_so_marvin_drops_it(since):
+    http = FakeMastodon()
+    refused("comments", {"since": since}, http, code="invalid_cursor")
+    assert http.requests == []
+
+
+@pytest.mark.parametrize("word", ["on", "y", "yes", "TRUE"])
+def test_a_private_reply_asked_for_in_words_stays_private(word):
+    http = FakeMastodon(statuses={"555": status_of("555")})
+    assert run("reply", {"comment_id": "555", "text": "Thanks!", "private": word}, http)["private"] is True
+    assert http.status_posts[0].form()["visibility"] == ["direct"]
+
+
+def test_a_blank_private_keeps_the_default():
+    http = FakeMastodon(statuses={"555": status_of("555")})
+    assert run("reply", {"comment_id": "555", "text": "Thanks!", "private": ""}, http)["private"] is True
+
+
+@pytest.mark.parametrize("name", ["private", "dry_run"])
+def test_a_word_that_is_neither_yes_nor_no_is_refused_before_anything_is_sent(name):
+    http = FakeMastodon(statuses={"555": status_of("555")})
+    refused("reply", {"comment_id": "555", "text": "Thanks!", name: "maybe"}, http)
+    assert http.status_posts == []
 
 
 # ---- reply -----------------------------------------------------------------------------------------------------------

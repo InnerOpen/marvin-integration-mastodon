@@ -78,7 +78,7 @@ COMMENT_KINDS = (KIND_COMMENT, KIND_REPLY, KIND_MENTION, KIND_MESSAGE)
 DEFAULT_COMMENTS_LIMIT = 50
 MAX_COMMENTS_LIMIT = 200
 NOTIFICATION_PAGE_SIZE = 40  # Mastodon's default page; its maximum is 80 (verify)
-MAX_NOTIFICATION_PAGES = 25  # a poll that finds more than this many new mentions picks the rest up next time
+MAX_NOTIFICATION_PAGES = 25  # pages of mentions one poll reads; the next carries on
 
 # A freshly uploaded video/audio is processed in the background (202); small images are ready at once on 4.0+.
 MEDIA_POLL_ATTEMPTS = 10
@@ -91,6 +91,7 @@ ERROR_TEXT_LIMIT = 300
 # alerts by itself. A retried post is safe: the status goes out under a content-derived Idempotency-Key.
 CODE_REFUSED = "refused"  # Mastodon can't take this post (over the limit, too many images, a 422): change the post
 CODE_AUTH = "auth"  # no token, or Mastodon rejected it / its scopes (401/403): fix the connection
+CODE_INVALID_CURSOR = "invalid_cursor"  # Marvin drops the cursor and reads again without it
 CODE_UNSUPPORTED = "unsupported"  # the network can't do what was asked (e.g. delete someone else's reply)
 CODE_CONFIG = "config"  # the connection's settings are unusable (no server, not https, bad visibility)
 CODE_RATE_LIMITED = "rate_limited"  # 429 (its Retry-After becomes retry_after)
@@ -178,10 +179,22 @@ def _positive_int(value, default: int) -> int:
     return number if number > 0 else default
 
 
-def _flag(value) -> bool:
-    """A workflow argument as a bool — templates can hand over the strings "true"/"false"."""
+_YES = ("true", "1", "yes", "y", "on")
+_NO = ("false", "0", "no", "n", "off")
+
+
+def _flag(value, default: bool) -> bool:
+    """A yes/no argument — templates can hand over the strings "true"/"false". Blank is "not given" (``default``); any other
+    word is refused, since guessing wrong can make a private message public."""
+    if value is None:
+        return default
     if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes")
+        word = value.strip().lower()
+        if not word:
+            return default
+        if word in _YES or word in _NO:
+            return word in _YES
+        raise MastodonError(f"{value!r} is not yes or no.", CODE_REFUSED)
     return bool(value)
 
 
@@ -731,7 +744,7 @@ class MastodonProvider(IntegrationProvider):
         link = (link or "").strip() or None
         if link and not re.match(r"^https?://\S+$", link):
             raise MastodonError(f"'link' must be an http(s) URL (got {link!r}).", CODE_REFUSED)
-        return {"text": text.strip(), "images": images, "alts": alts, "link": link, "dry_run": _flag(args.get("dry_run", False))}
+        return {"text": text.strip(), "images": images, "alts": alts, "link": link, "dry_run": _flag(args.get("dry_run"), False)}
 
     @staticmethod
     def _check_length(text: str, limits: dict, server: str, *, hint: str, appended: bool = False) -> None:
@@ -921,7 +934,7 @@ class MastodonProvider(IntegrationProvider):
     def _parse_comments(args: dict) -> tuple[str | None, int, tuple[str, ...]]:
         since = args.get("since")
         if since is not None and (not isinstance(since, str) or (since and not _STATUS_ID.match(since))):
-            raise MastodonError("'since' must be the cursor this plugin returned last time.", CODE_REFUSED)
+            raise MastodonError("'since' must be the cursor this plugin returned last time.", CODE_INVALID_CURSOR)
         raw = args.get("limit")
         try:
             limit = DEFAULT_COMMENTS_LIMIT if raw is None else int(raw)
@@ -942,15 +955,15 @@ class MastodonProvider(IntegrationProvider):
         return (int(text), text) if text.isdigit() else (-1, text)
 
     def _fetch_mentions(self, ctx: IntegrationContext, since: str | None, limit: int) -> list[dict]:
-        """Mention notifications newer than ``since``, newest first within each page: ``GET /api/v1/notifications`` pages back
-        with ``max_id`` until an empty page. Without a cursor it stops once ``limit`` are in hand (the newest ones; a first run
-        should not replay a whole history)."""
+        """Mention notifications newer than ``since``, oldest first: ``GET /api/v1/notifications`` pages forward with ``min_id``,
+        so a backlog over the page cap leaves only newer ones unread, which the cursor has not passed. Without a cursor it pages
+        back with ``max_id`` and stops once ``limit`` are in hand (the newest ones; a first run should not replay a whole history)."""
         found: dict[str, dict] = {}
-        max_id: str | None = None
+        newer_than, max_id = since, None
         for _ in range(MAX_NOTIFICATION_PAGES):
             params = [("types[]", "mention"), ("limit", str(NOTIFICATION_PAGE_SIZE))]
             if since:
-                params.append(("since_id", since))
+                params += [("since_id", since), ("min_id", newer_than)]
             if max_id:
                 params.append(("max_id", max_id))
             page = self._get(ctx, f"/api/v1/notifications?{urlencode(params)}", "notifications", list)
@@ -959,16 +972,21 @@ class MastodonProvider(IntegrationProvider):
                 break
             for note in page:
                 found[str(note["id"])] = note
-            oldest = min((str(n["id"]) for n in page), key=self._id_key)
-            if oldest == max_id:  # the server ignored max_id: don't loop forever
-                break
-            max_id = oldest
-            if not since and len(found) >= limit:
-                break
+            ids = [str(n["id"]) for n in page]
+            if since:
+                newest = max(ids, key=self._id_key)
+                if self._id_key(newest) <= self._id_key(newer_than):  # the server ignored min_id: don't loop forever
+                    break
+                newer_than = newest
+            else:
+                oldest = min(ids, key=self._id_key)
+                if oldest == max_id:  # the server ignored max_id
+                    break
+                max_id = oldest
+                if len(found) >= limit:
+                    break
         else:
-            ctx.logger.warning(
-                "mastodon: more than %d new mentions; the rest are picked up on the next poll", MAX_NOTIFICATION_PAGES * NOTIFICATION_PAGE_SIZE
-            )
+            ctx.logger.warning("mastodon: stopped after %d pages of mentions; the next poll carries on from here", MAX_NOTIFICATION_PAGES)
         return sorted(found.values(), key=lambda n: self._id_key(n["id"]))
 
     @staticmethod
@@ -1030,8 +1048,8 @@ class MastodonProvider(IntegrationProvider):
     def _action_reply(self, args: dict, ctx: IntegrationContext) -> dict:
         comment_id = self._id_arg(args, "comment_id", "reply")
         text = self._text_arg(args, "reply")
-        private = True if args.get("private") is None else _flag(args["private"])
-        dry_run = _flag(args.get("dry_run", False))
+        private = _flag(args.get("private"), True)
+        dry_run = _flag(args.get("dry_run"), False)
         server, configured, language = self._server(ctx), self._visibility(ctx), self._language(ctx)
         limits = self._limits(ctx, tolerate_failure=dry_run)
         acct = str((self._status(ctx, comment_id).get("account") or {}).get("acct") or "")
@@ -1087,7 +1105,7 @@ class MastodonProvider(IntegrationProvider):
         if not isinstance(to, dict):
             raise MastodonError("message needs 'to': {id} or {handle}.", CODE_REFUSED)
         text = self._text_arg(args, "message")
-        dry_run = _flag(args.get("dry_run", False))
+        dry_run = _flag(args.get("dry_run"), False)
         handle = str(to.get("handle") or "").strip().removeprefix("@")
         account_id = str(to.get("id") or "").strip()
         if handle and not _HANDLE.match(handle):

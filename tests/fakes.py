@@ -123,14 +123,18 @@ class FakeMastodon:
         return reply(404, {"error": "Record not found"})
 
     def _notifications(self, query) -> list[dict]:
-        """What Mastodon answers: newest first, only the asked types, after since_id and before max_id, at most ``limit``."""
+        """What Mastodon answers: newest first, only the asked types, after since_id and before max_id, at most ``limit``. With
+        min_id (which overrides since_id) it is the ``limit`` right after it, not the newest."""
         assert query.get("types[]") == ["mention"]
         found = [n for n in self.notifications if n["type"] in query["types[]"]]
         if "since_id" in query:
             found = [n for n in found if int(n["id"]) > int(query["since_id"][0])]
         if "max_id" in query:
             found = [n for n in found if int(n["id"]) < int(query["max_id"][0])]
-        return sorted(found, key=lambda n: -int(n["id"]))[: int(query.get("limit", ["40"])[0])]
+        limit = int(query.get("limit", ["40"])[0])
+        if "min_id" in query:
+            found = sorted((n for n in found if int(n["id"]) > int(query["min_id"][0])), key=lambda n: int(n["id"]))[:limit]
+        return sorted(found, key=lambda n: -int(n["id"]))[:limit]
 
     def post(self, url, *, json=None, data=None, headers=None, timeout=15):
         req = self._record("POST", url, headers, data, timeout)
